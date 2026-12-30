@@ -273,9 +273,14 @@ def _col_letter(index: int) -> str:
     return letters
 
 
-def write_xlsx(table: Table, text_columns: set[int], out_path: Path) -> None:
+def write_xlsx(table: Table, text_columns: set[int], out_path: Path,
+               audit_result: Audit | None = None, source_name: str = "",
+               changes: list[str] | None = None) -> None:
     """Write a minimal valid .xlsx. Code columns are inline strings, so
-    Excel can never re-interpret them; genuine numbers stay numeric."""
+    Excel can never re-interpret them; genuine numbers stay numeric.
+    When an audit is given, a second "ZeroKeep Audit" sheet travels inside
+    the workbook, so whoever receives the safe copy can see exactly what
+    was protected and why — no separate report file to lose."""
     def cell_xml(r: int, c: int, value: str, force_text: bool,
                  style: int = 0) -> str:
         ref = f"{_col_letter(c)}{r}"
@@ -320,12 +325,54 @@ def write_xlsx(table: Table, text_columns: set[int], out_path: Path) -> None:
         f'<cols>{cols_xml}</cols>'
         f'<sheetData>{"".join(rows_xml)}</sheetData>'
         f'{auto_filter}</worksheet>')
+    audit_sheet = ""
+    if audit_result is not None:
+        a_rows: list[tuple[str, str]] = [
+            ("ZeroKeep Audit", source_name),
+            ("Rows / columns",
+             f"{len(table.rows)} / {len(table.header)}"),
+            ("Values Excel would have corrupted",
+             str(len(audit_result.findings))),
+        ]
+        for risk, count in sorted(audit_result.by_risk.items()):
+            a_rows.append((risk, f"{count} — {RISK_DESCRIPTIONS[risk]}"))
+        for w in audit_result.warnings:
+            a_rows.append(("warning", w))
+        for ch in (changes or []):
+            a_rows.append(("repair", ch))
+        if audit_result.findings:
+            a_rows.append(("", ""))
+            a_rows.append(("Row / column", "Value [risk]"))
+            for f in audit_result.findings[:200]:
+                a_rows.append((f"row {f.row}, {f.column}",
+                               f"{f.value} [{f.risk}]"))
+            if len(audit_result.findings) > 200:
+                a_rows.append(("", f"… and "
+                               f"{len(audit_result.findings) - 200} more "
+                               "(see the .audit.md report)"))
+        a_xml = []
+        for r, (label, value) in enumerate(a_rows, start=1):
+            style = 1 if r == 1 else 0
+            a_xml.append(
+                f'<row r="{r}">{cell_xml(r, 0, label, True, style=style)}'
+                f'{cell_xml(r, 1, value, True, style=style)}</row>')
+        audit_sheet = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<worksheet xmlns="http://schemas.openxmlformats.org/'
+            'spreadsheetml/2006/main">'
+            '<cols><col min="1" max="1" width="34" customWidth="1"/>'
+            '<col min="2" max="2" width="72" customWidth="1"/></cols>'
+            f'<sheetData>{"".join(a_xml)}</sheetData></worksheet>')
+
+    sheets_xml = '<sheet name="Data" sheetId="1" r:id="rId1"/>'
+    if audit_sheet:
+        sheets_xml += '<sheet name="ZeroKeep Audit" sheetId="2" r:id="rId3"/>'
     workbook = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         '<workbook xmlns="http://schemas.openxmlformats.org/'
         'spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.'
         'org/officeDocument/2006/relationships"><sheets>'
-        '<sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>')
+        f'{sheets_xml}</sheets></workbook>')
     rels = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         '<Relationships xmlns="http://schemas.openxmlformats.org/package/'
@@ -340,7 +387,11 @@ def write_xlsx(table: Table, text_columns: set[int], out_path: Path) -> None:
         ' Target="worksheets/sheet1.xml"/>'
         '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/'
         'officeDocument/2006/relationships/styles" '
-        'Target="styles.xml"/></Relationships>')
+        'Target="styles.xml"/>'
+        + ('<Relationship Id="rId3" Type="http://schemas.openxmlformats.'
+           'org/officeDocument/2006/relationships/worksheet" '
+           'Target="worksheets/sheet2.xml"/>' if audit_sheet else "")
+        + '</Relationships>')
     styles = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         '<styleSheet xmlns="http://schemas.openxmlformats.org/'
@@ -366,7 +417,13 @@ def write_xlsx(table: Table, text_columns: set[int], out_path: Path) -> None:
         'vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
         '<Override PartName="/xl/worksheets/sheet1.xml" ContentType='
         '"application/vnd.openxmlformats-officedocument.spreadsheetml.'
-        'worksheet+xml"/></Types>')
+        'worksheet+xml"/>'
+        + ('<Override PartName="/xl/worksheets/sheet2.xml" ContentType='
+           '"application/vnd.openxmlformats-officedocument.spreadsheetml.'
+           'worksheet+xml"/>' if audit_sheet else "")
+        + '<Override PartName="/xl/styles.xml" ContentType='
+          '"application/vnd.openxmlformats-officedocument.spreadsheetml.'
+          'styles+xml"/></Types>')
 
     with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("[Content_Types].xml", content_types)
@@ -374,6 +431,8 @@ def write_xlsx(table: Table, text_columns: set[int], out_path: Path) -> None:
         z.writestr("xl/workbook.xml", workbook)
         z.writestr("xl/_rels/workbook.xml.rels", wb_rels)
         z.writestr("xl/worksheets/sheet1.xml", sheet)
+        if audit_sheet:
+            z.writestr("xl/worksheets/sheet2.xml", audit_sheet)
         z.writestr("xl/styles.xml", styles)
 
 
@@ -529,7 +588,9 @@ def _run_one(args, source: Path, batch_json: bool) -> tuple[int, dict | None]:
                 return 2, None
         if args.out_dir is not None:
             args.out_dir.mkdir(parents=True, exist_ok=True)
-        write_xlsx(table, result.text_columns, xlsx_path)
+        write_xlsx(table, result.text_columns, xlsx_path,
+                   audit_result=result, source_name=source.name,
+                   changes=changes)
         audit_path.write_text(
             "# " + report.replace("\n", "\n", 1), encoding="utf-8")
         if not args.json:

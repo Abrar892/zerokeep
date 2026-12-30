@@ -244,6 +244,26 @@ class ZeroKeepTest(unittest.TestCase):
         data = json.loads(buf.getvalue())
         self.assertEqual(len(data["warnings"]), 1)
 
+    def test_protect_embeds_audit_sheet_in_workbook(self):
+        src, _ = self.make_table(SAMPLE)
+        self.assertEqual(zk.main(["protect", str(src)]), 0)
+        with zipfile.ZipFile(self.dir / "contacts.safe.xlsx") as z:
+            names = z.namelist()
+            self.assertIn("xl/worksheets/sheet2.xml", names)
+            audit_sheet = z.read("xl/worksheets/sheet2.xml").decode()
+            workbook = z.read("xl/workbook.xml").decode()
+        self.assertIn("ZeroKeep Audit", workbook)
+        self.assertIn("contacts.csv", audit_sheet)
+        self.assertIn("MARCH1 [date-like]", audit_sheet)
+        self.assertIn("03001234567 [leading-zero]", audit_sheet)
+
+    def test_write_xlsx_without_audit_stays_single_sheet(self):
+        _, table = self.make_table(SAMPLE)
+        out = self.dir / "plain.xlsx"
+        zk.write_xlsx(table, zk.audit(table).text_columns, out)
+        with zipfile.ZipFile(out) as z:
+            self.assertNotIn("xl/worksheets/sheet2.xml", z.namelist())
+
 
 if __name__ == "__main__":
     unittest.main()
