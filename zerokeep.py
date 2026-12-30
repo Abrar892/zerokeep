@@ -1,0 +1,388 @@
+#!/usr/bin/env python3
+"""ZeroKeep — stop Excel corrupting your CSV.
+
+Excel guesses types when it opens a CSV. A Pakistani mobile like
+03001234567 loses its leading zero, a 13-digit CNIC turns into 3.52E+12,
+16+ digit account numbers lose digits past the 15th forever, and codes
+like MARCH1 or 1-2 become dates. Saving over the file makes it permanent.
+
+ZeroKeep checks a CSV first, reports every value Excel would corrupt,
+and writes an Excel-safe .xlsx copy where code columns stay text and
+genuine numbers stay numeric. Your original file is never touched.
+
+Offline, zero dependencies, Python 3.9+.
+
+Usage:
+    python zerokeep.py check   contacts.csv
+    python zerokeep.py protect contacts.csv [--force] [--dry-run]
+    python zerokeep.py repair  contacts.csv [--force] [--dry-run]
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import io
+import re
+import sys
+import zipfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from xml.sax.saxutils import escape
+
+__version__ = "1.0.0"
+
+# --------------------------------------------------------------------------
+# Corruption classes Excel applies to CSV values
+# --------------------------------------------------------------------------
+
+LEADING_ZERO = "leading-zero"        # 03001234567 -> 3001234567
+LONG_NUMBER = "long-number"          # 13+ digits -> 3.52E+12, 16+ truncated
+SCIENTIFIC_CODE = "scientific-code"  # 12E5 -> 1200000
+DATE_LIKE = "date-like"              # MARCH1 / 1-2 / 12/3 -> a date
+FORMULA = "formula-injection"        # =cmd / +cmd / @cmd run as formulas
+
+RISK_DESCRIPTIONS = {
+    LEADING_ZERO: "Excel drops the leading zero",
+    LONG_NUMBER: "Excel shows scientific notation / truncates past 15 digits",
+    SCIENTIFIC_CODE: "Excel reads this code as a number in scientific notation",
+    DATE_LIKE: "Excel converts this code into a date",
+    FORMULA: "Excel may run this cell as a formula",
+}
+
+_LEADING_ZERO_RE = re.compile(r"^[+-]?0\d+$")
+_DIGITS_RE = re.compile(r"^\d+$")
+_SCIENTIFIC_RE = re.compile(r"^[+-]?\d+(\.\d+)?[eE][+-]?\d+$")
+_MONTHS = ("jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec|"
+           "january|february|march|april|june|july|august|september|"
+           "october|november|december")
+_DATE_LIKE_RES = [
+    re.compile(rf"^({_MONTHS})[- ]?\d{{1,4}}$", re.IGNORECASE),   # MARCH1, Sep-24
+    re.compile(r"^\d{1,2}[-/]\d{1,2}([-/]\d{2,4})?$"),            # 1-2, 12/3/24
+    re.compile(r"^\d{1,2}[- ](" + _MONTHS + r")([ -]\d{2,4})?$", re.IGNORECASE),
+]
+_NUMBER_RE = re.compile(r"^[+-]?(\d+\.\d*|\.\d+|\d+)$")
+
+
+def classify(value: str) -> str | None:
+    """Return the corruption class Excel would apply, or None if safe."""
+    v = value.strip()
+    if not v:
+        return None
+    if v[0] in "=+@" or (v[0] == "-" and len(v) > 1 and not v[1].isdigit()):
+        return FORMULA
+    if _LEADING_ZERO_RE.match(v):
+        return LEADING_ZERO
+    if _DIGITS_RE.match(v) and len(v) >= 13:
+        return LONG_NUMBER
+    if _SCIENTIFIC_RE.match(v) and not _NUMBER_RE.match(v):
+        # A code like 12E5. Plain decimals never contain E.
+        return SCIENTIFIC_CODE
+    for rx in _DATE_LIKE_RES:
+        if rx.match(v):
+            return DATE_LIKE
+    return None
+
+
+def is_number(value: str) -> bool:
+    """True for a genuine number that is safe to keep numeric in Excel."""
+    v = value.strip()
+    return bool(_NUMBER_RE.match(v)) and classify(v) is None
+
+
+# --------------------------------------------------------------------------
+# Reading a CSV without guessing
+# --------------------------------------------------------------------------
+
+@dataclass
+class Table:
+    header: list[str]
+    rows: list[list[str]]
+    delimiter: str = ","
+    encoding: str = "utf-8"
+    has_bom: bool = False
+
+
+def read_csv(path: Path) -> Table:
+    raw = path.read_bytes()
+    has_bom = raw.startswith(b"\xef\xbb\xbf")
+    encoding = "utf-8-sig" if has_bom else "utf-8"
+    try:
+        text = raw.decode(encoding)
+    except UnicodeDecodeError:
+        text = raw.decode("cp1252")
+        encoding = "cp1252"
+    sample = text[:8192]
+    try:
+        dialect = csv.Sniffer().sniff(sample, delimiters=",;\t|")
+        delimiter = dialect.delimiter
+    except csv.Error:
+        delimiter = ","
+    reader = csv.reader(io.StringIO(text), delimiter=delimiter)
+    all_rows = [row for row in reader if any(cell.strip() for cell in row)]
+    if not all_rows:
+        return Table(header=[], rows=[], delimiter=delimiter,
+                     encoding=encoding, has_bom=has_bom)
+    header, rows = all_rows[0], all_rows[1:]
+    width = len(header)
+    rows = [(row + [""] * width)[:width] for row in rows]
+    return Table(header=header, rows=rows, delimiter=delimiter,
+                 encoding=encoding, has_bom=has_bom)
+
+
+# --------------------------------------------------------------------------
+# Audit
+# --------------------------------------------------------------------------
+
+@dataclass
+class Finding:
+    row: int          # 1-based data row
+    column: str
+    value: str
+    risk: str
+
+
+@dataclass
+class Audit:
+    findings: list[Finding] = field(default_factory=list)
+    text_columns: set[int] = field(default_factory=set)
+
+    @property
+    def by_risk(self) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for f in self.findings:
+            counts[f.risk] = counts.get(f.risk, 0) + 1
+        return counts
+
+
+def audit(table: Table) -> Audit:
+    """Find every value Excel would corrupt. A column with any at-risk
+    value is treated as a code column and stored as text when protected."""
+    result = Audit()
+    for r, row in enumerate(table.rows, start=1):
+        for c, value in enumerate(row):
+            risk = classify(value)
+            if risk:
+                result.findings.append(
+                    Finding(row=r, column=table.header[c], value=value.strip(),
+                            risk=risk))
+                result.text_columns.add(c)
+    # Columns that mix numbers and text are code columns too: storing the
+    # numeric-looking cells as numbers would split one column into two types.
+    for c in range(len(table.header)):
+        values = [row[c].strip() for row in table.rows if row[c].strip()]
+        if values and any(not _NUMBER_RE.match(v) for v in values) \
+                and any(_NUMBER_RE.match(v) for v in values):
+            result.text_columns.add(c)
+    return result
+
+
+def format_audit(table: Table, result: Audit, source_name: str) -> str:
+    lines = [f"ZeroKeep audit — {source_name}",
+             f"Rows: {len(table.rows)}  Columns: {len(table.header)}  "
+             f"Delimiter: {table.delimiter!r}  Encoding: {table.encoding}"
+             + ("  (BOM present)" if table.has_bom else ""), ""]
+    if not result.findings:
+        lines.append("No at-risk values found. Excel should open this file "
+                     "without corrupting codes.")
+        return "\n".join(lines) + "\n"
+    lines.append(f"{len(result.findings)} value(s) Excel would corrupt:")
+    for risk, count in sorted(result.by_risk.items()):
+        lines.append(f"  {risk}: {count} — {RISK_DESCRIPTIONS[risk]}")
+    lines.append("")
+    for f in result.findings[:50]:
+        lines.append(f"  row {f.row}, column {f.column!r}: {f.value!r} "
+                     f"[{f.risk}]")
+    if len(result.findings) > 50:
+        lines.append(f"  … and {len(result.findings) - 50} more")
+    code_cols = [table.header[c] for c in sorted(result.text_columns)]
+    if code_cols:
+        lines += ["", "Code columns that will be stored as text: "
+                  + ", ".join(code_cols)]
+    return "\n".join(lines) + "\n"
+
+
+# --------------------------------------------------------------------------
+# Writing an Excel-safe .xlsx with zero dependencies (zipfile + XML)
+# --------------------------------------------------------------------------
+
+def _col_letter(index: int) -> str:
+    letters = ""
+    index += 1
+    while index:
+        index, rem = divmod(index - 1, 26)
+        letters = chr(65 + rem) + letters
+    return letters
+
+
+def write_xlsx(table: Table, text_columns: set[int], out_path: Path) -> None:
+    """Write a minimal valid .xlsx. Code columns are inline strings, so
+    Excel can never re-interpret them; genuine numbers stay numeric."""
+    def cell_xml(r: int, c: int, value: str, force_text: bool) -> str:
+        ref = f"{_col_letter(c)}{r}"
+        v = value.strip()
+        if v == "":
+            return f'<c r="{ref}"/>'
+        if not force_text and is_number(v):
+            return f'<c r="{ref}"><v>{escape(v)}</v></c>'
+        return (f'<c r="{ref}" t="inlineStr"><is><t xml:space="preserve">'
+                f'{escape(value)}</t></is></c>')
+
+    rows_xml = []
+    header_cells = "".join(cell_xml(1, c, h, True)
+                           for c, h in enumerate(table.header))
+    rows_xml.append(f'<row r="1">{header_cells}</row>')
+    for r, row in enumerate(table.rows, start=2):
+        cells = "".join(cell_xml(r, c, value, c in text_columns)
+                        for c, value in enumerate(row))
+        rows_xml.append(f'<row r="{r}">{cells}</row>')
+
+    sheet = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/'
+        'spreadsheetml/2006/main">'
+        '<sheetViews><sheetView workbookViewId="0">'
+        '<pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" '
+        'state="frozen"/></sheetView></sheetViews>'
+        f'<sheetData>{"".join(rows_xml)}</sheetData></worksheet>')
+    workbook = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<workbook xmlns="http://schemas.openxmlformats.org/'
+        'spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.'
+        'org/officeDocument/2006/relationships"><sheets>'
+        '<sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>')
+    rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/'
+        '2006/relationships"><Relationship Id="rId1" Type="http://schemas.'
+        'openxmlformats.org/officeDocument/2006/relationships/officeDocument"'
+        ' Target="xl/workbook.xml"/></Relationships>')
+    wb_rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/'
+        '2006/relationships"><Relationship Id="rId1" Type="http://schemas.'
+        'openxmlformats.org/officeDocument/2006/relationships/worksheet"'
+        ' Target="worksheets/sheet1.xml"/></Relationships>')
+    content_types = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/'
+        'content-types"><Default Extension="rels" ContentType="application/'
+        'vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/xl/workbook.xml" ContentType="application/'
+        'vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+        '<Override PartName="/xl/worksheets/sheet1.xml" ContentType='
+        '"application/vnd.openxmlformats-officedocument.spreadsheetml.'
+        'worksheet+xml"/></Types>')
+
+    with zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("[Content_Types].xml", content_types)
+        z.writestr("_rels/.rels", rels)
+        z.writestr("xl/workbook.xml", workbook)
+        z.writestr("xl/_rels/workbook.xml.rels", wb_rels)
+        z.writestr("xl/worksheets/sheet1.xml", sheet)
+
+
+# --------------------------------------------------------------------------
+# Opt-in repair of already-stripped values (never silent, always listed)
+# --------------------------------------------------------------------------
+
+_PK_MOBILE_STRIPPED = re.compile(r"^3\d{9}$")     # 3001234567 -> 03001234567
+_CNIC_STRIPPED = re.compile(r"^\d{12}$")         # 12 digits -> pad to 13
+
+
+def repair(table: Table) -> list[str]:
+    """Restore known stripped patterns in place; return a change list.
+    Only two unambiguous patterns, only when the user runs `repair`."""
+    changes: list[str] = []
+    for r, row in enumerate(table.rows, start=1):
+        for c, value in enumerate(row):
+            v = value.strip()
+            header = table.header[c].lower()
+            if _PK_MOBILE_STRIPPED.match(v) and any(
+                    k in header for k in ("phone", "mobile", "cell", "contact")):
+                row[c] = "0" + v
+                changes.append(f"row {r}, column {table.header[c]!r}: "
+                               f"{v!r} -> {row[c]!r} (restored leading zero)")
+            elif _CNIC_STRIPPED.match(v) and "cnic" in header:
+                row[c] = v.zfill(13)
+                changes.append(f"row {r}, column {table.header[c]!r}: "
+                               f"{v!r} -> {row[c]!r} (padded to 13 digits)")
+    return changes
+
+
+# --------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------
+
+def _outputs(source: Path) -> tuple[Path, Path]:
+    return (source.with_name(source.stem + ".safe.xlsx"),
+            source.with_name(source.stem + ".audit.md"))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="zerokeep",
+        description="Stop Excel corrupting your CSV: check for at-risk "
+                    "codes and write an Excel-safe copy.")
+    parser.add_argument("--version", action="version",
+                        version=f"zerokeep {__version__}")
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name, help_text in [
+            ("check", "audit only — report values Excel would corrupt"),
+            ("protect", "write an Excel-safe .xlsx copy + audit report"),
+            ("repair", "restore stripped 03… mobiles / 13-digit CNICs, "
+                       "then protect (changes are listed, never silent)")]:
+        p = sub.add_parser(name, help=help_text)
+        p.add_argument("csv_file", type=Path)
+        p.add_argument("--dry-run", action="store_true",
+                       help="preview only, write nothing")
+        p.add_argument("--force", action="store_true",
+                       help="overwrite existing .safe.xlsx / .audit.md")
+    args = parser.parse_args(argv)
+
+    source: Path = args.csv_file
+    if not source.is_file():
+        print(f"zerokeep: file not found: {source}", file=sys.stderr)
+        return 2
+    table = read_csv(source)
+    if not table.header:
+        print("zerokeep: file is empty or has no header row", file=sys.stderr)
+        return 2
+
+    changes: list[str] = []
+    if args.command == "repair":
+        changes = repair(table)
+
+    result = audit(table)
+    report = format_audit(table, result, source.name)
+    if changes:
+        report += "\nRepairs applied (opt-in):\n" + "".join(
+            f"  {c}\n" for c in changes)
+    print(report, end="")
+
+    if args.command == "check":
+        # Exit 1 when corruption would happen, so scripts can gate on it.
+        return 1 if result.findings else 0
+    if args.dry_run:
+        xlsx_path, audit_path = _outputs(source)
+        print(f"[dry-run] would write {xlsx_path.name} and {audit_path.name}; "
+              "original untouched.")
+        return 0
+
+    xlsx_path, audit_path = _outputs(source)
+    for out in (xlsx_path, audit_path):
+        if out.exists() and not args.force:
+            print(f"zerokeep: {out.name} already exists — use --force to "
+                  "overwrite. Nothing written.", file=sys.stderr)
+            return 2
+    write_xlsx(table, result.text_columns, xlsx_path)
+    audit_path.write_text(
+        "# " + report.replace("\n", "\n", 1), encoding="utf-8")
+    print(f"Wrote {xlsx_path.name} (Excel-safe copy) and {audit_path.name}. "
+          f"Original {source.name} untouched.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
