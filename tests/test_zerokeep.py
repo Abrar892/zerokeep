@@ -147,5 +147,31 @@ class ZeroKeepTest(unittest.TestCase):
         self.assertTrue((self.dir / "contacts.safe.xlsx").exists())
 
 
+    def test_text_columns_forces_safe_looking_column_to_text(self):
+        # roll numbers like 59 look safe today; tomorrow's 059 would not.
+        src, _ = self.make_table("name,roll_no,fee\nAyesha,59,45000\n")
+        self.assertEqual(zk.main(
+            ["protect", str(src), "--text-columns", "roll_no"]), 0)
+        with zipfile.ZipFile(self.dir / "contacts.safe.xlsx") as z:
+            sheet = z.read("xl/worksheets/sheet1.xml").decode()
+        self.assertIn(">59</t>", sheet)        # stored as text
+        self.assertIn("<v>45000</v>", sheet)   # fee still numeric
+
+    def test_text_columns_unknown_name_is_an_error(self):
+        src, _ = self.make_table(SAMPLE)
+        self.assertEqual(zk.main(
+            ["protect", str(src), "--text-columns", "rollno"]), 2)
+        self.assertFalse((self.dir / "contacts.safe.xlsx").exists())
+
+    def test_out_dir_writes_outputs_elsewhere(self):
+        src, _ = self.make_table(SAMPLE)
+        out = self.dir / "protected"
+        self.assertEqual(zk.main(
+            ["protect", str(src), "--out-dir", str(out)]), 0)
+        self.assertTrue((out / "contacts.safe.xlsx").exists())
+        self.assertTrue((out / "contacts.audit.md").exists())
+        self.assertFalse((self.dir / "contacts.safe.xlsx").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

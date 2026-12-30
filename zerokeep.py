@@ -342,9 +342,23 @@ def repair(table: Table) -> list[str]:
 # CLI
 # --------------------------------------------------------------------------
 
-def _outputs(source: Path) -> tuple[Path, Path]:
-    return (source.with_name(source.stem + ".safe.xlsx"),
-            source.with_name(source.stem + ".audit.md"))
+def _outputs(source: Path, out_dir: Path | None = None) -> tuple[Path, Path]:
+    folder = out_dir if out_dir is not None else source.parent
+    return (folder / (source.stem + ".safe.xlsx"),
+            folder / (source.stem + ".audit.md"))
+
+
+def forced_text_columns(table: Table, names: list[str]) -> set[int]:
+    """Resolve --text-columns names to indexes. Unknown names are an error:
+    silently ignoring a typo would leave that column unprotected."""
+    indexes: set[int] = set()
+    for name in names:
+        if name not in table.header:
+            raise ValueError(
+                f"unknown column {name!r} — columns are: "
+                + ", ".join(table.header))
+        indexes.add(table.header.index(name))
+    return indexes
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -368,6 +382,13 @@ def main(argv: list[str] | None = None) -> int:
                        help="overwrite existing .safe.xlsx / .audit.md")
         p.add_argument("--json", action="store_true",
                        help="print the audit as JSON (for scripts/CI)")
+        p.add_argument("--text-columns", default="",
+                       help="comma-separated columns to always store as "
+                            "text, even if no value looks at-risk yet "
+                            "(e.g. --text-columns roll_no,account_no)")
+        p.add_argument("--out-dir", type=Path, default=None,
+                       help="write .safe.xlsx/.audit.md here instead of "
+                            "next to the CSV")
     args = parser.parse_args(argv)
 
     source: Path = args.csv_file
@@ -384,6 +405,14 @@ def main(argv: list[str] | None = None) -> int:
         changes = repair(table)
 
     result = audit(table)
+    if args.text_columns.strip():
+        try:
+            result.text_columns |= forced_text_columns(
+                table, [n.strip() for n in args.text_columns.split(",")
+                        if n.strip()])
+        except ValueError as exc:
+            print(f"zerokeep: {exc}", file=sys.stderr)
+            return 2
     report = format_audit(table, result, source.name)
     if changes:
         report += "\nRepairs applied (opt-in):\n" + "".join(
@@ -398,18 +427,20 @@ def main(argv: list[str] | None = None) -> int:
         # Exit 1 when corruption would happen, so scripts can gate on it.
         return 1 if result.findings else 0
     if args.dry_run:
-        xlsx_path, audit_path = _outputs(source)
+        xlsx_path, audit_path = _outputs(source, args.out_dir)
         if not args.json:  # keep stdout parseable JSON
             print(f"[dry-run] would write {xlsx_path.name} and "
                   f"{audit_path.name}; original untouched.")
         return 0
 
-    xlsx_path, audit_path = _outputs(source)
+    xlsx_path, audit_path = _outputs(source, args.out_dir)
     for out in (xlsx_path, audit_path):
         if out.exists() and not args.force:
             print(f"zerokeep: {out.name} already exists — use --force to "
                   "overwrite. Nothing written.", file=sys.stderr)
             return 2
+    if args.out_dir is not None:
+        args.out_dir.mkdir(parents=True, exist_ok=True)
     write_xlsx(table, result.text_columns, xlsx_path)
     audit_path.write_text(
         "# " + report.replace("\n", "\n", 1), encoding="utf-8")
