@@ -2,6 +2,9 @@
 
 Run with:  python -m unittest discover -s tests -v
 """
+import contextlib
+import io
+import json
 import sys
 import tempfile
 import unittest
@@ -121,6 +124,27 @@ class ZeroKeepTest(unittest.TestCase):
         self.assertEqual(table.delimiter, ";")
         self.assertTrue(table.has_bom)
         self.assertEqual(table.header, ["name", "mobile"])
+
+
+    def test_json_audit_is_parseable_and_complete(self):
+        src, _ = self.make_table(SAMPLE)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = zk.main(["check", str(src), "--json"])
+        self.assertEqual(code, 1)
+        data = json.loads(buf.getvalue())
+        self.assertEqual(data["by_risk"][zk.LEADING_ZERO], 2)
+        self.assertIn("mobile", data["text_columns"])
+        self.assertTrue(any(f["value"] == "03001234567"
+                            for f in data["findings"]))
+
+    def test_json_protect_stdout_stays_pure_json(self):
+        src, _ = self.make_table(SAMPLE)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(zk.main(["protect", str(src), "--json"]), 0)
+        json.loads(buf.getvalue())  # no trailing human text
+        self.assertTrue((self.dir / "contacts.safe.xlsx").exists())
 
 
 if __name__ == "__main__":

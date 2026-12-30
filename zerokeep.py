@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import csv
 import io
+import json
 import re
 import sys
 import zipfile
@@ -202,6 +203,32 @@ def format_audit(table: Table, result: Audit, source_name: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+def audit_to_dict(table: Table, result: Audit, source_name: str,
+                  changes: list[str] | None = None) -> dict:
+    """Machine-readable audit, so scripts and CI can gate on the details,
+    not just the exit code. Same findings as the human report."""
+    return {
+        "tool": "zerokeep",
+        "version": __version__,
+        "source": source_name,
+        "rows": len(table.rows),
+        "columns": table.header,
+        "delimiter": table.delimiter,
+        "encoding": table.encoding,
+        "bom": table.has_bom,
+        "at_risk": len(result.findings),
+        "by_risk": dict(sorted(result.by_risk.items())),
+        "text_columns": [table.header[c]
+                         for c in sorted(result.text_columns)],
+        "findings": [
+            {"row": f.row, "column": f.column, "value": f.value,
+             "risk": f.risk, "description": RISK_DESCRIPTIONS[f.risk]}
+            for f in result.findings
+        ],
+        "repairs": list(changes or []),
+    }
+
+
 # --------------------------------------------------------------------------
 # Writing an Excel-safe .xlsx with zero dependencies (zipfile + XML)
 # --------------------------------------------------------------------------
@@ -339,6 +366,8 @@ def main(argv: list[str] | None = None) -> int:
                        help="preview only, write nothing")
         p.add_argument("--force", action="store_true",
                        help="overwrite existing .safe.xlsx / .audit.md")
+        p.add_argument("--json", action="store_true",
+                       help="print the audit as JSON (for scripts/CI)")
     args = parser.parse_args(argv)
 
     source: Path = args.csv_file
@@ -359,15 +388,20 @@ def main(argv: list[str] | None = None) -> int:
     if changes:
         report += "\nRepairs applied (opt-in):\n" + "".join(
             f"  {c}\n" for c in changes)
-    print(report, end="")
+    if args.json:
+        print(json.dumps(audit_to_dict(table, result, source.name, changes),
+                         indent=2, ensure_ascii=False))
+    else:
+        print(report, end="")
 
     if args.command == "check":
         # Exit 1 when corruption would happen, so scripts can gate on it.
         return 1 if result.findings else 0
     if args.dry_run:
         xlsx_path, audit_path = _outputs(source)
-        print(f"[dry-run] would write {xlsx_path.name} and {audit_path.name}; "
-              "original untouched.")
+        if not args.json:  # keep stdout parseable JSON
+            print(f"[dry-run] would write {xlsx_path.name} and "
+                  f"{audit_path.name}; original untouched.")
         return 0
 
     xlsx_path, audit_path = _outputs(source)
@@ -379,8 +413,9 @@ def main(argv: list[str] | None = None) -> int:
     write_xlsx(table, result.text_columns, xlsx_path)
     audit_path.write_text(
         "# " + report.replace("\n", "\n", 1), encoding="utf-8")
-    print(f"Wrote {xlsx_path.name} (Excel-safe copy) and {audit_path.name}. "
-          f"Original {source.name} untouched.")
+    if not args.json:
+        print(f"Wrote {xlsx_path.name} (Excel-safe copy) and "
+              f"{audit_path.name}. Original {source.name} untouched.")
     return 0
 
 
