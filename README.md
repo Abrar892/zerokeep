@@ -39,6 +39,9 @@ python zerokeep.py repair contacts.csv
 - `--text-columns roll_no,account_no` force-protects named columns as text even when today's values look safe (a roll number `59` is fine; tomorrow's `059` is not). A misspelled column name is an error, never silently ignored.
 - `--out-dir protected/` writes the `.safe.xlsx` and `.audit.md` to another folder instead of next to the CSV.
 - The safe copy opens ready to use: bold frozen header, column widths sized to the content (no `###` hiding a CNIC), and filters on.
+- **Batch mode:** pass many files at once — `python zerokeep.py protect class-a.csv class-b.csv class-c.csv` — a whole term's lists in one run. One bad file never stops the rest; `--json` prints one parseable array for the batch.
+- **Structural warnings:** duplicate or blank headers and ragged rows (values possibly shifted into the wrong column) are flagged in the report and JSON, even when no value would be corrupted.
+- **Audit sheet inside the workbook:** every `.safe.xlsx` carries a second **ZeroKeep Audit** sheet listing what was protected and why, so the explanation travels with the file you share.
 
 ## Try it in 10 seconds
 
@@ -58,7 +61,7 @@ Python 3.9+. No packages to install, no internet, no account. Works on Windows, 
 ## Run the tests
 
 ```bash
-python -m unittest discover -s tests -v   # 21 tests
+python -m unittest discover -s tests -v   # 30 tests
 ```
 
 ## Honest limits

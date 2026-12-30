@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.2.0 — 2026-12-30
+
+- Batch mode: `check` / `protect` / `repair` accept many CSVs in one run;
+  one bad file never stops the rest, batch `--json` prints one array,
+  exit code is the worst per-file result.
+- Structural warnings: duplicate/blank headers and ragged rows flagged in
+  the human report, the `.audit.md` and JSON `warnings`.
+- The safe XLSX now embeds a **ZeroKeep Audit** sheet (counts by class,
+  warnings, repairs, at-risk values) so the report travels with the file.
+- Tests: 30 (was 21).
+
 ## 1.1.0 — 2026-12-30
 
 - `--json`: machine-readable audit output for scripts/CI (stdout stays
