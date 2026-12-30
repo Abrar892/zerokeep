@@ -1,0 +1,127 @@
+"""Tests for ZeroKeep — every corruption class, protection, repair, CLI.
+
+Run with:  python -m unittest discover -s tests -v
+"""
+import sys
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import zerokeep as zk
+
+SAMPLE = ("name,mobile,cnic,code,batch,fee\n"
+          "Ayesha,03001234567,3520212345678,MARCH1,1-2,45000\n"
+          "Bilal,03219876543,3520298765432,12E5,3-4,45000\n")
+
+
+class ZeroKeepTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def make_table(self, text, name="contacts.csv"):
+        p = self.dir / name
+        p.write_text(text, encoding="utf-8")
+        return p, zk.read_csv(p)
+
+    def test_classify_leading_zero(self):
+        self.assertEqual(zk.classify("03001234567"), zk.LEADING_ZERO)
+
+    def test_classify_long_number_cnic(self):
+        self.assertEqual(zk.classify("3520212345678"), zk.LONG_NUMBER)
+
+    def test_classify_scientific_code(self):
+        self.assertEqual(zk.classify("12E5"), zk.SCIENTIFIC_CODE)
+
+    def test_classify_date_like_codes(self):
+        self.assertEqual(zk.classify("MARCH1"), zk.DATE_LIKE)
+        self.assertEqual(zk.classify("1-2"), zk.DATE_LIKE)
+        self.assertEqual(zk.classify("SEPT2"), zk.DATE_LIKE)
+
+    def test_classify_formula_injection(self):
+        self.assertEqual(zk.classify("=2+5"), zk.FORMULA)
+        self.assertEqual(zk.classify("@SUM(A1:A9)"), zk.FORMULA)
+
+    def test_safe_values_not_flagged(self):
+        self.assertIsNone(zk.classify("45000"))
+        self.assertIsNone(zk.classify("Ayesha Khan"))
+        self.assertIsNone(zk.classify("98.5"))
+        self.assertIsNone(zk.classify(""))
+
+    def test_audit_finds_all_classes(self):
+        _, table = self.make_table(SAMPLE)
+        result = zk.audit(table)
+        self.assertEqual(result.by_risk[zk.LEADING_ZERO], 2)
+        self.assertEqual(result.by_risk[zk.LONG_NUMBER], 2)
+        self.assertEqual(result.by_risk[zk.DATE_LIKE], 3)  # MARCH1, 1-2, 3-4
+        self.assertEqual(result.by_risk[zk.SCIENTIFIC_CODE], 1)
+        self.assertNotIn(table.header.index("fee"), result.text_columns)
+        self.assertIn(table.header.index("mobile"), result.text_columns)
+
+    def test_protect_writes_text_codes_and_numeric_fees(self):
+        _, table = self.make_table(SAMPLE)
+        result = zk.audit(table)
+        out = self.dir / "contacts.safe.xlsx"
+        zk.write_xlsx(table, result.text_columns, out)
+        with zipfile.ZipFile(out) as z:
+            sheet = z.read("xl/worksheets/sheet1.xml").decode()
+        self.assertIn("03001234567", sheet)      # survives byte-for-byte
+        self.assertIn("3520212345678", sheet)
+        self.assertIn('t="inlineStr"', sheet)
+        self.assertIn("<v>45000</v>", sheet)      # fee stays numeric
+
+    def test_original_never_touched(self):
+        src, _ = self.make_table(SAMPLE)
+        before = src.read_bytes()
+        self.assertEqual(zk.main(["protect", str(src)]), 0)
+        self.assertEqual(src.read_bytes(), before)
+        self.assertTrue((self.dir / "contacts.safe.xlsx").exists())
+        self.assertTrue((self.dir / "contacts.audit.md").exists())
+
+    def test_refuses_overwrite_without_force(self):
+        src, _ = self.make_table(SAMPLE)
+        self.assertEqual(zk.main(["protect", str(src)]), 0)
+        self.assertEqual(zk.main(["protect", str(src)]), 2)
+        self.assertEqual(zk.main(["protect", str(src), "--force"]), 0)
+
+    def test_check_exit_code_gates_on_risk(self):
+        risky, _ = self.make_table(SAMPLE)
+        self.assertEqual(zk.main(["check", str(risky)]), 1)
+        safe, _ = self.make_table("name,fee\nAyesha,45000\n", "safe.csv")
+        self.assertEqual(zk.main(["check", str(safe)]), 0)
+
+    def test_dry_run_writes_nothing(self):
+        src, _ = self.make_table(SAMPLE)
+        self.assertEqual(zk.main(["protect", str(src), "--dry-run"]), 0)
+        self.assertFalse((self.dir / "contacts.safe.xlsx").exists())
+
+    def test_repair_restores_stripped_mobile_and_cnic(self):
+        _, table = self.make_table(
+            "name,mobile,cnic\nAyesha,3001234567,520212345678\n")
+        changes = zk.repair(table)
+        self.assertEqual(table.rows[0][1], "03001234567")
+        self.assertEqual(table.rows[0][2], "0520212345678")
+        self.assertEqual(len(changes), 2)
+
+    def test_repair_ignores_non_phone_columns(self):
+        _, table = self.make_table("name,fee\nAyesha,3001234567\n")
+        self.assertEqual(zk.repair(table), [])
+        self.assertEqual(table.rows[0][1], "3001234567")
+
+    def test_semicolon_and_bom_detection(self):
+        p = self.dir / "eu.csv"
+        p.write_bytes(b"\xef\xbb\xbfname;mobile\nAyesha;03001234567\n")
+        table = zk.read_csv(p)
+        self.assertEqual(table.delimiter, ";")
+        self.assertTrue(table.has_bom)
+        self.assertEqual(table.header, ["name", "mobile"])
+
+
+if __name__ == "__main__":
+    unittest.main()
