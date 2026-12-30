@@ -186,6 +186,37 @@ class ZeroKeepTest(unittest.TestCase):
         self.assertIn('width="15"', sheet)            # CNIC col: 13+2
         self.assertIn('<autoFilter ref="A1:F3"/>', sheet)
 
+    def test_batch_protect_many_files_one_run(self):
+        a, _ = self.make_table(SAMPLE, "class-a.csv")
+        b, _ = self.make_table(SAMPLE, "class-b.csv")
+        self.assertEqual(zk.main(["protect", str(a), str(b)]), 0)
+        self.assertTrue((self.dir / "class-a.safe.xlsx").exists())
+        self.assertTrue((self.dir / "class-b.safe.xlsx").exists())
+
+    def test_batch_check_exit_one_if_any_file_risky(self):
+        safe, _ = self.make_table("name,fee\nAyesha,45000\n", "safe.csv")
+        risky, _ = self.make_table(SAMPLE, "risky.csv")
+        self.assertEqual(zk.main(["check", str(safe), str(risky)]), 1)
+        self.assertEqual(zk.main(["check", str(safe)]), 0)
+
+    def test_batch_missing_file_does_not_stop_the_rest(self):
+        good, _ = self.make_table(SAMPLE, "good.csv")
+        missing = self.dir / "nope.csv"
+        self.assertEqual(
+            zk.main(["protect", str(missing), str(good)]), 2)
+        self.assertTrue((self.dir / "good.safe.xlsx").exists())
+
+    def test_batch_json_is_one_parseable_array(self):
+        a, _ = self.make_table(SAMPLE, "a.csv")
+        b, _ = self.make_table("name,fee\nAyesha,45000\n", "b.csv")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = zk.main(["check", str(a), str(b), "--json"])
+        self.assertEqual(code, 1)
+        data = json.loads(buf.getvalue())
+        self.assertEqual([d["source"] for d in data], ["a.csv", "b.csv"])
+        self.assertEqual(data[1]["at_risk"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

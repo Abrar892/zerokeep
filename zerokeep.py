@@ -411,7 +411,9 @@ def main(argv: list[str] | None = None) -> int:
             ("repair", "restore stripped 03… mobiles / 13-digit CNICs, "
                        "then protect (changes are listed, never silent)")]:
         p = sub.add_parser(name, help=help_text)
-        p.add_argument("csv_file", type=Path)
+        p.add_argument("csv_files", type=Path, nargs="+", metavar="CSV",
+                       help="one or more CSV files (batch: a whole term's "
+                            "class lists in one run)")
         p.add_argument("--dry-run", action="store_true",
                        help="preview only, write nothing")
         p.add_argument("--force", action="store_true",
@@ -426,64 +428,83 @@ def main(argv: list[str] | None = None) -> int:
                        help="write .safe.xlsx/.audit.md here instead of "
                             "next to the CSV")
     args = parser.parse_args(argv)
-
-    source: Path = args.csv_file
-    if not source.is_file():
-        print(f"zerokeep: file not found: {source}", file=sys.stderr)
+    codes: list[int] = []
+    payloads: list[dict] = []
+    batch_json = args.json and len(args.csv_files) > 1
+    for source in args.csv_files:
+        # Batch: one bad file never stops the rest — an office protecting
+        # twenty class lists should not lose nineteen to one typo.
+        code, payload = _run_one(args, source, batch_json)
+        codes.append(code)
+        if payload is not None:
+            payloads.append(payload)
+    if batch_json:
+        print(json.dumps(payloads, indent=2, ensure_ascii=False))
+    if 2 in codes:
         return 2
-    table = read_csv(source)
-    if not table.header:
-        print("zerokeep: file is empty or has no header row", file=sys.stderr)
-        return 2
+    return 1 if 1 in codes else 0
 
-    changes: list[str] = []
-    if args.command == "repair":
-        changes = repair(table)
 
-    result = audit(table)
-    if args.text_columns.strip():
-        try:
-            result.text_columns |= forced_text_columns(
-                table, [n.strip() for n in args.text_columns.split(",")
-                        if n.strip()])
-        except ValueError as exc:
-            print(f"zerokeep: {exc}", file=sys.stderr)
-            return 2
-    report = format_audit(table, result, source.name)
-    if changes:
-        report += "\nRepairs applied (opt-in):\n" + "".join(
-            f"  {c}\n" for c in changes)
-    if args.json:
-        print(json.dumps(audit_to_dict(table, result, source.name, changes),
-                         indent=2, ensure_ascii=False))
-    else:
-        print(report, end="")
+def _run_one(args, source: Path, batch_json: bool) -> tuple[int, dict | None]:
 
-    if args.command == "check":
-        # Exit 1 when corruption would happen, so scripts can gate on it.
-        return 1 if result.findings else 0
-    if args.dry_run:
+        if not source.is_file():
+            print(f"zerokeep: file not found: {source}", file=sys.stderr)
+            return 2, None
+        table = read_csv(source)
+        if not table.header:
+            print("zerokeep: file is empty or has no header row", file=sys.stderr)
+            return 2, None
+
+        changes: list[str] = []
+        if args.command == "repair":
+            changes = repair(table)
+
+        result = audit(table)
+        if args.text_columns.strip():
+            try:
+                result.text_columns |= forced_text_columns(
+                    table, [n.strip() for n in args.text_columns.split(",")
+                            if n.strip()])
+            except ValueError as exc:
+                print(f"zerokeep: {exc}", file=sys.stderr)
+                return 2, None
+        report = format_audit(table, result, source.name)
+        if changes:
+            report += "\nRepairs applied (opt-in):\n" + "".join(
+                f"  {c}\n" for c in changes)
+        payload = audit_to_dict(table, result, source.name, changes)
+        if batch_json:
+            pass  # collected by main(); stdout gets one JSON array
+        elif args.json:
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+        else:
+            print(report, end="")
+
+        if args.command == "check":
+            # Exit 1 when corruption would happen, so scripts can gate on it.
+            return (1 if result.findings else 0), payload
+        if args.dry_run:
+            xlsx_path, audit_path = _outputs(source, args.out_dir)
+            if not args.json:  # keep stdout parseable JSON
+                print(f"[dry-run] would write {xlsx_path.name} and "
+                      f"{audit_path.name}; original untouched.")
+            return 0, payload
+
         xlsx_path, audit_path = _outputs(source, args.out_dir)
-        if not args.json:  # keep stdout parseable JSON
-            print(f"[dry-run] would write {xlsx_path.name} and "
-                  f"{audit_path.name}; original untouched.")
-        return 0
-
-    xlsx_path, audit_path = _outputs(source, args.out_dir)
-    for out in (xlsx_path, audit_path):
-        if out.exists() and not args.force:
-            print(f"zerokeep: {out.name} already exists — use --force to "
-                  "overwrite. Nothing written.", file=sys.stderr)
-            return 2
-    if args.out_dir is not None:
-        args.out_dir.mkdir(parents=True, exist_ok=True)
-    write_xlsx(table, result.text_columns, xlsx_path)
-    audit_path.write_text(
-        "# " + report.replace("\n", "\n", 1), encoding="utf-8")
-    if not args.json:
-        print(f"Wrote {xlsx_path.name} (Excel-safe copy) and "
-              f"{audit_path.name}. Original {source.name} untouched.")
-    return 0
+        for out in (xlsx_path, audit_path):
+            if out.exists() and not args.force:
+                print(f"zerokeep: {out.name} already exists — use --force to "
+                      "overwrite. Nothing written.", file=sys.stderr)
+                return 2, None
+        if args.out_dir is not None:
+            args.out_dir.mkdir(parents=True, exist_ok=True)
+        write_xlsx(table, result.text_columns, xlsx_path)
+        audit_path.write_text(
+            "# " + report.replace("\n", "\n", 1), encoding="utf-8")
+        if not args.json:
+            print(f"Wrote {xlsx_path.name} (Excel-safe copy) and "
+                  f"{audit_path.name}. Original {source.name} untouched.")
+        return 0, payload
 
 
 if __name__ == "__main__":
