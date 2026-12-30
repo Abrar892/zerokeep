@@ -102,6 +102,7 @@ class Table:
     delimiter: str = ","
     encoding: str = "utf-8"
     has_bom: bool = False
+    ragged_rows: list[int] = field(default_factory=list)  # 1-based data rows
 
 
 def read_csv(path: Path) -> Table:
@@ -126,9 +127,12 @@ def read_csv(path: Path) -> Table:
                      encoding=encoding, has_bom=has_bom)
     header, rows = all_rows[0], all_rows[1:]
     width = len(header)
+    # Rows shorter/longer than the header are padded/truncated to fit, but
+    # never silently: their numbers are kept for a structural warning.
+    ragged = [i for i, row in enumerate(rows, start=1) if len(row) != width]
     rows = [(row + [""] * width)[:width] for row in rows]
     return Table(header=header, rows=rows, delimiter=delimiter,
-                 encoding=encoding, has_bom=has_bom)
+                 encoding=encoding, has_bom=has_bom, ragged_rows=ragged)
 
 
 # --------------------------------------------------------------------------
@@ -147,6 +151,7 @@ class Finding:
 class Audit:
     findings: list[Finding] = field(default_factory=list)
     text_columns: set[int] = field(default_factory=set)
+    warnings: list[str] = field(default_factory=list)
 
     @property
     def by_risk(self) -> dict[str, int]:
@@ -160,6 +165,27 @@ def audit(table: Table) -> Audit:
     """Find every value Excel would corrupt. A column with any at-risk
     value is treated as a code column and stored as text when protected."""
     result = Audit()
+    # Structural problems Excel will not warn about either: duplicate or
+    # blank headers make columns impossible to tell apart downstream, and
+    # ragged rows mean values may have shifted into the wrong column.
+    seen: dict[str, int] = {}
+    for c, name in enumerate(table.header, start=1):
+        key = name.strip().lower()
+        if not key:
+            result.warnings.append(f"column {c} has a blank header")
+        elif key in seen:
+            result.warnings.append(
+                f"duplicate header {name.strip()!r} "
+                f"(columns {seen[key]} and {c})")
+        else:
+            seen[key] = c
+    if table.ragged_rows:
+        shown = ", ".join(str(r) for r in table.ragged_rows[:10])
+        more = (f" and {len(table.ragged_rows) - 10} more"
+                if len(table.ragged_rows) > 10 else "")
+        result.warnings.append(
+            f"{len(table.ragged_rows)} row(s) do not match the header "
+            f"width (data rows {shown}{more}) — values may be shifted")
     for r, row in enumerate(table.rows, start=1):
         for c, value in enumerate(row):
             risk = classify(value)
@@ -183,6 +209,10 @@ def format_audit(table: Table, result: Audit, source_name: str) -> str:
              f"Rows: {len(table.rows)}  Columns: {len(table.header)}  "
              f"Delimiter: {table.delimiter!r}  Encoding: {table.encoding}"
              + ("  (BOM present)" if table.has_bom else ""), ""]
+    if result.warnings:
+        lines.append("Structural warnings:")
+        lines += [f"  ! {w}" for w in result.warnings]
+        lines.append("")
     if not result.findings:
         lines.append("No at-risk values found. Excel should open this file "
                      "without corrupting codes.")
@@ -217,6 +247,7 @@ def audit_to_dict(table: Table, result: Audit, source_name: str,
         "encoding": table.encoding,
         "bom": table.has_bom,
         "at_risk": len(result.findings),
+        "warnings": list(result.warnings),
         "by_risk": dict(sorted(result.by_risk.items())),
         "text_columns": [table.header[c]
                          for c in sorted(result.text_columns)],

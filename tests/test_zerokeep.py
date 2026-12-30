@@ -217,6 +217,33 @@ class ZeroKeepTest(unittest.TestCase):
         self.assertEqual([d["source"] for d in data], ["a.csv", "b.csv"])
         self.assertEqual(data[1]["at_risk"], 0)
 
+    def test_duplicate_and_blank_headers_warn(self):
+        _, table = self.make_table("name,mobile,,Mobile\nAyesha,0300,x,0301\n")
+        result = zk.audit(table)
+        self.assertTrue(any("duplicate header" in w
+                            for w in result.warnings))
+        self.assertTrue(any("blank header" in w for w in result.warnings))
+        report = zk.format_audit(table, result, "x.csv")
+        self.assertIn("Structural warnings:", report)
+
+    def test_ragged_rows_warn_and_still_pad(self):
+        _, table = self.make_table(
+            "name,mobile,fee\nAyesha,03001234567\nBilal,03219876543,45000,x\n")
+        self.assertEqual(table.ragged_rows, [1, 2])
+        self.assertEqual(table.rows[0], ["Ayesha", "03001234567", ""])
+        result = zk.audit(table)
+        self.assertTrue(any("do not match the header width" in w
+                            for w in result.warnings))
+
+    def test_warnings_reach_json_even_when_safe(self):
+        src, _ = self.make_table("name,name\nAyesha,Khan\n")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = zk.main(["check", str(src), "--json"])
+        self.assertEqual(code, 0)  # warnings inform, corruption gates
+        data = json.loads(buf.getvalue())
+        self.assertEqual(len(data["warnings"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
