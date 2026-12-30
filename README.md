@@ -35,6 +35,10 @@ python zerokeep.py repair contacts.csv
 - **`protect`** writes `contacts.safe.xlsx` where code columns are stored as **text** (Excel can never re-interpret them) while genuine numbers like fees stay **numeric** and summable. Header row is frozen. It also writes `contacts.audit.md`, a plain-language report of what was at risk.
 - **`repair`** restores two unambiguous stripped patterns — 10-digit mobiles starting with `3` in a phone/mobile column → `03…`, and 12-digit values in a CNIC column → padded to 13 — and lists every change. It never guesses anywhere else.
 - `--dry-run` previews without writing. Existing outputs are never overwritten without `--force`.
+- `--json` prints the audit as machine-readable JSON (findings, counts by class, text columns) for scripts and CI — stdout stays pure JSON, and `check` still exits `1` when corruption would happen.
+- `--text-columns roll_no,account_no` force-protects named columns as text even when today's values look safe (a roll number `59` is fine; tomorrow's `059` is not). A misspelled column name is an error, never silently ignored.
+- `--out-dir protected/` writes the `.safe.xlsx` and `.audit.md` to another folder instead of next to the CSV.
+- The safe copy opens ready to use: bold frozen header, column widths sized to the content (no `###` hiding a CNIC), and filters on.
 
 ## Try it in 10 seconds
 
@@ -54,7 +58,7 @@ Python 3.9+. No packages to install, no internet, no account. Works on Windows, 
 ## Run the tests
 
 ```bash
-python -m unittest discover -s tests -v   # 15 tests
+python -m unittest discover -s tests -v   # 21 tests
 ```
 
 ## Honest limits

@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.1.0 — 2026-12-30
+
+- `--json`: machine-readable audit output for scripts/CI (stdout stays
+  pure JSON; `check` exit codes unchanged).
+- `--text-columns`: force named columns to text even when current values
+  look safe; unknown column names error out instead of being ignored.
+- `--out-dir`: write the safe copy and audit report to another folder.
+- Safe XLSX polish: bold header, content-sized column widths, autofilter.
+- Tests: 21 (was 15).
+
 ## 1.0.0 — 2026-12-30
 
 - `check`: audit a CSV for every value Excel would corrupt — leading-zero
