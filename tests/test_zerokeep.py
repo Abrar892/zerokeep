@@ -173,5 +173,19 @@ class ZeroKeepTest(unittest.TestCase):
         self.assertFalse((self.dir / "contacts.safe.xlsx").exists())
 
 
+    def test_xlsx_has_bold_header_widths_and_autofilter(self):
+        _, table = self.make_table(SAMPLE)
+        out = self.dir / "contacts.safe.xlsx"
+        zk.write_xlsx(table, zk.audit(table).text_columns, out)
+        with zipfile.ZipFile(out) as z:
+            sheet = z.read("xl/worksheets/sheet1.xml").decode()
+            styles = z.read("xl/styles.xml").decode()
+        self.assertIn('s="1"', sheet)                 # bold header style
+        self.assertIn("<b/>", styles)
+        self.assertIn("<cols>", sheet)
+        self.assertIn('width="15"', sheet)            # CNIC col: 13+2
+        self.assertIn('<autoFilter ref="A1:F3"/>', sheet)
+
+
 if __name__ == "__main__":
     unittest.main()

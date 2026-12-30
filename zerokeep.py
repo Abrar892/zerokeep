@@ -245,24 +245,39 @@ def _col_letter(index: int) -> str:
 def write_xlsx(table: Table, text_columns: set[int], out_path: Path) -> None:
     """Write a minimal valid .xlsx. Code columns are inline strings, so
     Excel can never re-interpret them; genuine numbers stay numeric."""
-    def cell_xml(r: int, c: int, value: str, force_text: bool) -> str:
+    def cell_xml(r: int, c: int, value: str, force_text: bool,
+                 style: int = 0) -> str:
         ref = f"{_col_letter(c)}{r}"
         v = value.strip()
+        s_attr = f' s="{style}"' if style else ""
         if v == "":
-            return f'<c r="{ref}"/>'
+            return f'<c r="{ref}"{s_attr}/>'
         if not force_text and is_number(v):
-            return f'<c r="{ref}"><v>{escape(v)}</v></c>'
-        return (f'<c r="{ref}" t="inlineStr"><is><t xml:space="preserve">'
-                f'{escape(value)}</t></is></c>')
+            return f'<c r="{ref}"{s_attr}><v>{escape(v)}</v></c>'
+        return (f'<c r="{ref}"{s_attr} t="inlineStr"><is>'
+                f'<t xml:space="preserve">{escape(value)}</t></is></c>')
 
     rows_xml = []
-    header_cells = "".join(cell_xml(1, c, h, True)
+    header_cells = "".join(cell_xml(1, c, h, True, style=1)
                            for c, h in enumerate(table.header))
     rows_xml.append(f'<row r="1">{header_cells}</row>')
     for r, row in enumerate(table.rows, start=2):
         cells = "".join(cell_xml(r, c, value, c in text_columns)
                         for c, value in enumerate(row))
         rows_xml.append(f'<row r="{r}">{cells}</row>')
+
+    # Widths sized to the longest value per column (clamped 10..42), so a
+    # 13-digit CNIC is readable on open instead of hidden behind ###.
+    cols_xml = ""
+    for c, header in enumerate(table.header):
+        longest = max([len(header)]
+                      + [len(row[c].strip()) for row in table.rows])
+        width = min(42, max(10, longest + 2))
+        cols_xml += (f'<col min="{c + 1}" max="{c + 1}" '
+                     f'width="{width}" customWidth="1"/>')
+    last_col = _col_letter(len(table.header) - 1) if table.header else "A"
+    auto_filter = (f'<autoFilter ref="A1:{last_col}{len(table.rows) + 1}"/>'
+                   if table.header and table.rows else "")
 
     sheet = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
@@ -271,7 +286,9 @@ def write_xlsx(table: Table, text_columns: set[int], out_path: Path) -> None:
         '<sheetViews><sheetView workbookViewId="0">'
         '<pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" '
         'state="frozen"/></sheetView></sheetViews>'
-        f'<sheetData>{"".join(rows_xml)}</sheetData></worksheet>')
+        f'<cols>{cols_xml}</cols>'
+        f'<sheetData>{"".join(rows_xml)}</sheetData>'
+        f'{auto_filter}</worksheet>')
     workbook = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         '<workbook xmlns="http://schemas.openxmlformats.org/'
@@ -289,7 +306,25 @@ def write_xlsx(table: Table, text_columns: set[int], out_path: Path) -> None:
         '<Relationships xmlns="http://schemas.openxmlformats.org/package/'
         '2006/relationships"><Relationship Id="rId1" Type="http://schemas.'
         'openxmlformats.org/officeDocument/2006/relationships/worksheet"'
-        ' Target="worksheets/sheet1.xml"/></Relationships>')
+        ' Target="worksheets/sheet1.xml"/>'
+        '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/'
+        'officeDocument/2006/relationships/styles" '
+        'Target="styles.xml"/></Relationships>')
+    styles = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<styleSheet xmlns="http://schemas.openxmlformats.org/'
+        'spreadsheetml/2006/main">'
+        '<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font>'
+        '<font><b/><sz val="11"/><name val="Calibri"/></font></fonts>'
+        '<fills count="2"><fill><patternFill patternType="none"/></fill>'
+        '<fill><patternFill patternType="gray125"/></fill></fills>'
+        '<borders count="1"><border/></borders>'
+        '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" '
+        'borderId="0"/></cellStyleXfs>'
+        '<cellXfs count="2">'
+        '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
+        '<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" '
+        'applyFont="1"/></cellXfs></styleSheet>')
     content_types = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         '<Types xmlns="http://schemas.openxmlformats.org/package/2006/'
@@ -308,6 +343,7 @@ def write_xlsx(table: Table, text_columns: set[int], out_path: Path) -> None:
         z.writestr("xl/workbook.xml", workbook)
         z.writestr("xl/_rels/workbook.xml.rels", wb_rels)
         z.writestr("xl/worksheets/sheet1.xml", sheet)
+        z.writestr("xl/styles.xml", styles)
 
 
 # --------------------------------------------------------------------------
